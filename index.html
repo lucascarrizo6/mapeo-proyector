@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Mapeo con proyector</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:system-ui,sans-serif;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  body.run{cursor:none}
+  canvas.sup{position:absolute;left:0;top:0;width:512px;height:512px;transform-origin:0 0}
+  .h{position:absolute;width:22px;height:22px;margin:-11px 0 0 -11px;border-radius:50%;
+     background:#ff2d6f;border:2px solid #fff;cursor:grab;z-index:10;touch-action:none}
+  .h.sel{background:#2df0ff}
+  body.run .h,body.run #ayuda,body.run #barra{display:none}
+  @media (pointer:coarse){.h{width:34px;height:34px;margin:-17px 0 0 -17px} #ayuda{display:none}}
+  #barra{position:fixed;left:50%;transform:translateX(-50%);bottom:max(10px,env(safe-area-inset-bottom));
+     display:flex;flex-wrap:wrap;justify-content:center;gap:6px;z-index:20;max-width:96vw}
+  #barra button{font:600 14px system-ui;color:#fff;background:rgba(30,30,45,.9);border:1px solid #555;
+     border-radius:9px;padding:9px 12px}
+  #barra button.on{background:#2df0ff;color:#000;border-color:#2df0ff}
+  #barra .listo{background:#d81b5a;border-color:#d81b5a}
+  #ayuda{position:fixed;left:16px;top:16px;color:#fff;background:rgba(20,20,30,.85);
+     padding:12px 16px;border-radius:10px;font-size:14px;line-height:1.6;z-index:20;max-width:420px}
+  #ayuda b{color:#2df0ff}
+</style>
+</head>
+<body>
+<div id="barra">
+  <button data-m="0">Grilla</button><button data-m="1">Fuego</button><button data-m="2">Mármol</button>
+  <button data-m="3">Líneas</button><button data-m="4">Cuadrados</button><button data-m="5">Auto</button>
+  <button id="bNueva">+ Cara</button><button id="bQuitar">Quitar cara</button>
+  <button id="bListo" class="listo">Listo</button>
+</div>
+<div id="ayuda">
+  <b>Modo ajuste</b> — arrastrá los puntos hasta las esquinas de cada cara del mueble.<br>
+  <b>N</b> nueva cara · <b>Borrar</b> quita la cara elegida (celeste)<br>
+  <b>0</b> grilla · <b>1</b> fuego · <b>2</b> mármol azul · <b>3</b> líneas violetas · <b>4</b> cuadrados · <b>5</b> automático<br>
+  <b>E</b> o tocar la pantalla: mostrar/ocultar ajuste · <b>F</b> pantalla completa<br>
+  Se guarda solo.
+</div>
+<script>
+const KEY='mapeo-proyector-v1';
+const R=512;
+let estado=JSON.parse(localStorage.getItem(KEY)||'null')||{modo:0,caras:[]};
+if(!estado.caras.length){
+  const w=innerWidth,h=innerHeight;
+  estado.caras=[
+    [[w*.2,h*.2],[w*.7,h*.2],[w*.75,h*.4],[w*.25,h*.4]],   // arriba
+    [[w*.25,h*.4],[w*.75,h*.4],[w*.75,h*.8],[w*.25,h*.8]]  // frente
+  ];
+}
+let sel=0, editando=true, inicio=performance.now();
+const guardar=()=>localStorage.setItem(KEY,JSON.stringify(estado));
+
+// --- homografía del cuadrado R×R a 4 puntos ---
+function homografia(dst){
+  const src=[[0,0],[R,0],[R,R],[0,R]], A=[], b=[];
+  for(let i=0;i<4;i++){
+    const [x,y]=src[i],[u,v]=dst[i];
+    A.push([x,y,1,0,0,0,-u*x,-u*y]); b.push(u);
+    A.push([0,0,0,x,y,1,-v*x,-v*y]); b.push(v);
+  }
+  for(let c=0;c<8;c++){                       // Gauss
+    let p=c; for(let r=c+1;r<8;r++) if(Math.abs(A[r][c])>Math.abs(A[p][c])) p=r;
+    [A[c],A[p]]=[A[p],A[c]]; [b[c],b[p]]=[b[p],b[c]];
+    for(let r=0;r<8;r++){ if(r===c) continue;
+      const f=A[r][c]/A[c][c]; for(let k=c;k<8;k++) A[r][k]-=f*A[c][k]; b[r]-=f*b[c]; }
+  }
+  const h=b.map((v,i)=>v/A[i][i]);
+  return `matrix3d(${h[0]},${h[3]},0,${h[6]},${h[1]},${h[4]},0,${h[7]},0,0,1,0,${h[2]},${h[5]},0,1)`;
+}
+
+// --- dibujos (shader) ---
+const FRAG=`precision highp float;
+uniform float t; uniform int modo; uniform float semilla; varying vec2 p;
+float hash(vec2 q){return fract(sin(dot(q,vec2(127.1,311.7)))*43758.5453);}
+float ruido(vec2 q){vec2 i=floor(q),f=fract(q);f=f*f*(3.-2.*f);
+  return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+float fbm(vec2 q){float v=0.,a=.5;for(int i=0;i<5;i++){v+=a*ruido(q);q*=2.03;a*=.5;}return v;}
+vec2 warp(vec2 q,float s){vec2 a=vec2(fbm(q+s*t*.15),fbm(q+vec2(5.2,1.3)-s*t*.12));
+  return q+2.5*vec2(fbm(q+3.*a+vec2(1.7,9.2)+t*.1),fbm(q+3.*a+vec2(8.3,2.8)-t*.1));}
+void main(){
+  vec2 q=p+semilla; vec3 c;
+  if(modo==0){ vec2 g=abs(fract(p*vec2(12.,8.))-.5); float l=step(.46,max(g.x,g.y));
+    float borde=step(.985,max(abs(p.x-.5),abs(p.y-.5))*2.); c=vec3(max(l*.9,borde)); }
+  else if(modo==1){ vec2 w=warp(q*3.,1.); float f=fbm(w);
+    c=mix(vec3(.15,.05,.6),vec3(.9,.1,0.),smoothstep(.3,.55,f));
+    c=mix(c,vec3(1.,.55,0.),smoothstep(.55,.7,f)); c=mix(c,vec3(1.,1.,.4),smoothstep(.7,.85,f)); }
+  else if(modo==2){ vec2 w=warp(q*2.,.7); float v=sin(fbm(w)*40.);
+    c=mix(vec3(0.,.15,.9),vec3(.75,.9,1.),smoothstep(.6,1.,v)); c+=vec3(.0,.1,.4)*(1.-abs(v)); }
+  else if(modo==3){ float d=abs(p.x-.5)+abs(p.y-.5); float k=fract(d*10.-t*.4);
+    float l=smoothstep(.08,0.,abs(k-.5)-.38); float brillo=.5+.5*sin(t*2.+d*6.);
+    c=vec3(.55,.15,1.)*l*(.5+brillo); }
+  else { float d=max(abs(p.x-.5),abs(p.y-.5)); float k=fract(d*8.-t*.5);
+    float ban=step(.5,fract(p.x*6.+t*.2));
+    c=mix(vec3(.9,.85,1.),vec3(.6,.2,1.),ban)*step(.55,k)+vec3(.15,.0,.3)*(1.-step(.55,k)); }
+  gl_FragColor=vec4(c,1.);
+}`;
+const VERT=`attribute vec2 a; varying vec2 p; void main(){p=a*.5+.5;gl_Position=vec4(a,0,1);}`;
+
+const caras=[];
+function crearCara(pts,i){
+  const cv=document.createElement('canvas'); cv.className='sup'; cv.width=cv.height=R;
+  document.body.appendChild(cv);
+  const gl=cv.getContext('webgl');
+  const sh=(tipo,src)=>{const s=gl.createShader(tipo);gl.shaderSource(s,src);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) console.error(gl.getShaderInfoLog(s)); return s;};
+  const pr=gl.createProgram(); gl.attachShader(pr,sh(gl.VERTEX_SHADER,VERT));
+  gl.attachShader(pr,sh(gl.FRAGMENT_SHADER,FRAG)); gl.linkProgram(pr); gl.useProgram(pr);
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
+  const asas=pts.map((pt,k)=>{const d=document.createElement('div');d.className='h';document.body.appendChild(d);
+    d.onpointerdown=e=>{d.setPointerCapture(e.pointerId);elegir(caras.indexOf(cara));
+      d.onpointermove=ev=>{pt[0]=ev.clientX;pt[1]=ev.clientY;ubicar(cara);};
+      d.onpointerup=()=>{d.onpointermove=null;guardar();};};
+    return d;});
+  const cara={cv,gl,pts,asas,u:{t:gl.getUniformLocation(pr,'t'),m:gl.getUniformLocation(pr,'modo'),
+    s:gl.getUniformLocation(pr,'semilla')},semilla:i*3.7};
+  ubicar(cara); return cara;
+}
+function ubicar(c){
+  c.cv.style.transform=homografia(c.pts);
+  c.asas.forEach((d,k)=>{d.style.left=c.pts[k][0]+'px';d.style.top=c.pts[k][1]+'px';});
+}
+function elegir(i){sel=i;caras.forEach((c,k)=>c.asas.forEach(d=>d.classList.toggle('sel',k===i)));}
+function quitar(i){const c=caras[i];if(!c)return;c.cv.remove();c.asas.forEach(d=>d.remove());
+  caras.splice(i,1);estado.caras.splice(i,1);guardar();elegir(0);}
+estado.caras.forEach((p,i)=>caras.push(crearCara(p,i))); elegir(0);
+
+function ponerModo(m){estado.modo=m;guardar();
+  document.querySelectorAll('#barra [data-m]').forEach(b=>b.classList.toggle('on',+b.dataset.m===m));}
+function alternar(){editando=!editando;document.body.classList.toggle('run',!editando);}
+function nueva(){const w=innerWidth/2,h=innerHeight/2,p=[[w-120,h-80],[w+120,h-80],[w+120,h+80],[w-120,h+80]];
+  estado.caras.push(p);caras.push(crearCara(p,caras.length));elegir(caras.length-1);guardar();}
+document.querySelectorAll('#barra [data-m]').forEach(b=>b.onclick=()=>ponerModo(+b.dataset.m));
+bNueva.onclick=nueva; bQuitar.onclick=()=>quitar(sel);
+bListo.onclick=e=>{e.stopPropagation();alternar();
+  const d=document.documentElement; if(d.requestFullscreen&&!document.fullscreenElement) d.requestFullscreen().catch(()=>{});};
+// en modo función, un toque en cualquier lado vuelve al ajuste
+addEventListener('pointerup',e=>{if(!editando) alternar();});
+ponerModo(estado.modo);
+addEventListener('keydown',e=>{
+  const k=e.key.toLowerCase();
+  if(k>='0'&&k<='5') ponerModo(+k);
+  else if(k==='e') alternar();
+  else if(k==='f'){document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen();}
+  else if(k==='n') nueva();
+  else if(k==='backspace'||k==='delete') quitar(sel);
+});
+
+function cuadro(now){
+  const t=(now-inicio)/1000;
+  const modo=estado.modo===5?1+Math.floor(t/8)%4:estado.modo;
+  for(const c of caras){c.gl.viewport(0,0,R,R);c.gl.uniform1f(c.u.t,t);c.gl.uniform1i(c.u.m,modo);
+    c.gl.uniform1f(c.u.s,c.semilla);c.gl.drawArrays(c.gl.TRIANGLE_STRIP,0,4);}
+  requestAnimationFrame(cuadro);
+}
+requestAnimationFrame(cuadro);
+</script>
+</body>
+</html>
